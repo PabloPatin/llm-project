@@ -19,6 +19,22 @@ RELATION_MEANINGS = {
 }
 
 
+_COMMUNITY_SUMMARY_PROMPT = (
+    "Изложи факты об одном сообществе для сервисного инженера, по-русски, до 150 слов. Начинай "
+    "сразу с фактов. Кратко передай каждую представленную группу связей. Сохраняй точные названия и "
+    "оба конца связи. Объединять модели в одну фразу можно только там, где у них одинаковы "
+    "перечисленные детали. Сохраняй направления замен и принадлежность линейке, если они даны. "
+    "Список сущностей не устанавливает связей."
+)
+
+_OBSERVED_FAILURES_PROMPT = (
+    "\nЧастоту бери только из раздела наблюдаемых отказов и его итогов. Приведи узел, модели и "
+    "готовые числа упоминаний. Если раздела нет, пиши только о технических связях. Не выдавай "
+    "диагностическое значение кода ошибки за наблюдаемый отказ. При отсутствии связей перечисли "
+    "сущности."
+)
+
+
 def detect_communities(graph: nx.DiGraph) -> list[Community]:
     """Разбивает узлы на сообщества алгоритмом Лувена с фиксированным `seed`.
 
@@ -49,20 +65,26 @@ def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient)
     subgraph = graph.subgraph(community.nodes)
     names = {node: subgraph.nodes[node].get("name", node.split(":", 1)[-1]) for node in sorted(subgraph)}
     facts = []
+    observed_failures = []
     failures_by_model: Counter[str] = Counter()
     failures_by_component: Counter[str] = Counter()
     for source, target, attrs in sorted(subgraph.edges(data=True)):
         relation = attrs["type"]
         weight = attrs["weight"]
-        facts.append(RELATION_MEANINGS[relation].format(source=names[source], target=names[target], weight=weight))
+        fact = RELATION_MEANINGS[relation].format(source=names[source], target=names[target], weight=weight)
         if relation == "FAILED":
+            observed_failures.append(fact)
             failures_by_model[source] += weight
             failures_by_component[target] += weight
+        else:
+            facts.append(fact)
 
-    sections = [
-        "Сущности:\n" + ("\n".join(f"- {node}" for node in names) or "нет"),
-        "Факты:\n" + ("\n".join(f"- {fact}" for fact in facts) or "нет"),
-    ]
+    sections = ["Сущности:\n" + ("\n".join(f"- {node}" for node in names) or "нет")]
+    if facts:
+        sections.append("Технические связи:\n" + "\n".join(f"- {fact}" for fact in facts))
+    if observed_failures:
+        observations = "\n".join(f"- {fact}" for fact in observed_failures)
+        sections.append("Наблюдаемые отказы (число упоминаний):\n" + observations)
     if len(failures_by_model) > 1 or len(failures_by_component) > 1:
         for title, counts in (
             ("Суммы весов FAILED по моделям", failures_by_model),
@@ -71,27 +93,15 @@ def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient)
             rows = "\n".join(f"- {names[node]}: {weight}" for node, weight in counts.most_common())
             sections.append(f"{title}:\n{rows}")
 
+    prompt = _COMMUNITY_SUMMARY_PROMPT
+    if observed_failures:
+        prompt += _OBSERVED_FAILURES_PROMPT
+    elif not facts:
+        prompt += " При отсутствии связей перечисли сущности."
+
     response = llm.chat(
         [
-            {
-                "role": "system",
-                "content": (
-                    "Перед тобой аналитика, собранная по сервисной документации об оборудовании. "
-                    "Проанализируй факты, их взаимосвязи и частоту упоминаний. "
-                    "Подготовь для сотрудника сервисной службы связную сводку на русском языке, до 150 слов. "
-                    "Объединяй связанные сведения, например код ошибки, отказавший узел и регламент "
-                    "или исходную деталь, её замену и поставщика. Выделяй главное и убирай повторы. "
-                    "Сохраняй исходные коды, названия и смысл связей. Привязывай каждую деталь к указанной "
-                    "для неё модели. Используй только переданные сведения. "
-                    "Числа из блока «Факты» обозначают количество упоминаний в документации. "
-                    "Числа из блоков «Суммы весов» служат только для выбора главного и остаются за кадром. "
-                    "Формулируй выводы обычными словами, без технических меток и рекомендаций. "
-                    "Сравнивай только сопоставимые факты из входных данных. К примеру для одного компонента "
-                    "можно сравнить число отрывков с упоминанием его отказа у разных моделей. "
-                    "Если дан один факт, передай его одним предложением, сохранив смысл связи и её участников. "
-                    "Если фактов нет, кратко назови сущности."
-                ),
-            },
+            {"role": "system", "content": prompt},
             {"role": "user", "content": "\n\n".join(sections)},
         ]
     )
