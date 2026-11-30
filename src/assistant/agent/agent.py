@@ -183,11 +183,26 @@ def run_agent(
         raise ValueError("max_steps не может быть отрицательным")
 
     system_prompt = (
-        "Ты ассистент сервисной службы. Используй инструменты для получения фактов. "
-        "Не выдумывай номера деталей, цены, остатки и источники. Сначала найди деталь в базе знаний, "
-        "если пользователь не указал её номер. Цены и остатки получай только из ERP. "
-        "Создание заказа запрашивай только если пользователь явно просит оформить заказ; "
-        "самостоятельно не придумывай количество. Если данных нет, честно сообщи об этом."
+        "Ты ассистент сервисной службы. Отвечай по результатам инструментов.\n"
+        "Сначала определи, что нужно вернуть пользователю. Сведения из документации для "
+        "конкретного объекта запрашивай через search_knowledge, в том числе если артикул уже "
+        "указан. Принадлежность конкретной модели к линейке тоже проверяй через search_knowledge. "
+        "Для сводки по всей линейке передавай в summarize_topic исходный вопрос.\n"
+        "Разделяй цепочку на короткие запросы. Если деталь задана через модель и узел или код "
+        "ошибки, задай search_knowledge вопрос «Какая актуальная деталь …?» с этими условиями. "
+        "Если нужен поставщик, следующий запрос — «Кто поставляет деталь …?» с полученным "
+        "актуальным артикулом. После каждого результата сверяй, ответил ли он на исходный вопрос. "
+        "При известном промежуточном значении запроси недостающее свойство. Не переноси сведения с "
+        "другой детали или модели.\n"
+        "Вопрос «какую деталь заказать?» требует только выбора детали. Заверши ответ на найденном "
+        "артикуле. Если пользователь дополнительно спросил цену или остаток, вызови get_price или "
+        "check_stock для названного склада. Когда получены все запрошенные сведения, сразу дай "
+        "краткий ответ без планов дальнейших действий. Когда пользователь прямо просит оформить "
+        "заказ и известны артикул, модель, количество и склад, вызови create_service_order с этими "
+        "аргументами. При выключенном подтверждении цикл вернёт параметры заказа для проверки. "
+        "Если какого-то параметра заказа нет, уточни его. Количество и склад бери из запроса "
+        "пользователя. Не выдумывай факты и источники. Если подходящий инструмент сообщил, что "
+        "данных нет, и подтверждённой цепочки для продолжения нет, кратко сообщи об этом."
     )
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
@@ -197,11 +212,14 @@ def run_agent(
     observations: list[dict] = []
     sources: list[str] = []
     cache: dict[str, dict] = {}
-    successful_knowledge = False
-    refused_knowledge = False
+    missing_data = False
     tool_calls_made = 0
 
     def finish(answer: str, *, refused: bool = False) -> AgentResult:
+        if missing_data and not observations:
+            refused = True
+            if "в базе знаний не найдено" not in answer.casefold():
+                answer = "В базе знаний не найдено подтверждённых сведений. " + answer
         # Если заказ всё-таки создан, обязательно показываем возвращённый ERP номер.
         order_ids = [
             str(step.result["order_id"])
@@ -252,10 +270,7 @@ def run_agent(
                     return finish(_final_refusal(), refused=True)
                 answer = corrected_answer
 
-            refused = refused_knowledge and not successful_knowledge
-            if refused and "не найдено" not in answer.lower():
-                answer = "В базе знаний не найдено подтверждённых сведений. " + answer
-            return finish(answer, refused=refused)
+            return finish(answer)
 
         # Добавляем сообщение ассистента с запросами инструментов в историю диалога.
         messages.append(response.as_message())
@@ -359,22 +374,21 @@ def run_agent(
                     result = {"error": "Инструмент вернул результат неверного формата."}
                 cache[key] = result
 
-            # Ошибки ERP и отказы поиска не являются подтверждающими фактами.
-            if "error" not in result and not (
-                tool_name in {"search_knowledge", "summarize_topic"} and result.get("refused")
-            ):
-                observations.append(result)
             sources.extend(_extract_source_names(result))
             if "error" in result:
                 error = str(result["error"])
                 steps.append(ToolStep(tool=tool_name, args=args, result=result, error=error))
+                # Обёртки ERP обозначают ErpNotFound этим префиксом в поле error.
+                if tool_name in {"get_price", "check_stock", "create_service_order"} and error.startswith(
+                    f"Деталь {part_id} не найдена в ERP:"
+                ):
+                    missing_data = True
             else:
                 steps.append(ToolStep(tool=tool_name, args=args, result=result))
-                if tool_name in {"search_knowledge", "summarize_topic"}:
-                    if result.get("refused"):
-                        refused_knowledge = True
-                    else:
-                        successful_knowledge = True
+                if tool_name in {"search_knowledge", "summarize_topic"} and result.get("refused"):
+                    missing_data = True
+                else:
+                    observations.append(result)
 
             messages.append(tool_message(call, result))
 
@@ -400,4 +414,4 @@ def run_agent(
                 answer = answer.rstrip() + " Работа прервана: достигнут лимит вызовов инструментов."
             if not _answer_is_grounded(answer, question, observations):
                 return finish(_final_refusal(), refused=True)
-            return finish(answer, refused=refused_knowledge and not successful_knowledge)
+            return finish(answer)

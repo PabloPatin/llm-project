@@ -8,21 +8,7 @@ from assistant.infra.grounding import CODE_TYPES, canonical_name, find_codes, lo
 from assistant.infra.llm import LLMClient
 from assistant.infra.schemas import EXTRACTION_SCHEMA, Chunk, Entity, ExtractionResult, Relation
 
-_PROMPT = (
-    "Извлеки сущности и связи. Верни ТОЛЬКО JSON.\n\n"
-    "ГЛАВНЫЕ ПРАВИЛА:\n"
-    "1. Извлекай ВСЕ логичные связи, даже неявные (если деталь упомянута в контексте модели — это HAS_PART).\n"
-    "2. Имена сущностей и коды бери ДОСЛОВНО из текста (символ в символ, как написано). "
-    "Не меняй регистр, не добавляй дефисы, не сокращай.\n\n"
-    "ТИПЫ СУЩНОСТЕЙ: ProductLine, Model, Component, Part, ErrorCode, Procedure, Supplier.\n"
-    "ТИПЫ СВЯЗЕЙ (subject -> object):\n"
-    "BELONGS_TO: Model->ProductLine, HAS_PART: Model->Part, IS_A: Part->Component, "
-    "INDICATES: ErrorCode->Component, FIXED_BY: ErrorCode->Procedure, "
-    "REPLACED_BY: Part->Part, SUPPLIED_BY: Part->Supplier, FAILED: Model->Component.\n\n"
-    "ФОРМАТ:\n"
-    '{"entities":[{"type":"Model","name":"A"}],"relations":[{"subject_type":"Model","subject":"A","type":"HAS_PART","object_type":"Part","object":"B"}]}\n\n'
-    "ТЕКСТ:\n"
-)
+_PROMPT = Path(__file__).with_name("extraction_prompt.md").read_text(encoding="utf-8").rstrip() + "\n\n"
 
 vocabulary_path = Path(__file__).resolve().parents[3] / "data" / "vocabulary.json"
 
@@ -42,6 +28,8 @@ def _ask(chunk_text: str, llm: LLMClient) -> dict:
     resp = llm.chat(
         [{"role": "user", "content": _PROMPT + chunk_text}],
         json_schema=EXTRACTION_SCHEMA,
+        # Для строки с артикулом, типом и поставщиком нужны три JSON-записи.
+        max_tokens=3072,
     )
     raw = getattr(resp, "content", resp)
     data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
